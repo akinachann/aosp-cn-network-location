@@ -13,18 +13,35 @@
 #   2) 把 installerPackageName 设成系统安装器
 #   3) 权限库兜底：把百度的 ACCESS_BACKGROUND_LOCATION 改成已授权
 #   4) 应用数据快照还原（模块被禁用过时系统会删掉 /data/data/<pkg>）
-#   5) 禁用 microG 自带的两个定位组件
-#   6) 主动触发一次定位
+#   5) 主动触发一次定位
+#
+# 5) 禁用 microG 自带的 fused / network 定位服务，让系统 fused 回落到 AOSP，
+#    否则 microG 会占住 fused 槽位、百度收不到请求（这一步是百度能接管的前提）。
 
 PKG=com.baidu.map.location
-GMS=com.google.android.gms
-GMS_FUSED="$GMS/org.microg.gms.location.provider.FusedLocationProviderService"
-GMS_NLP="$GMS/org.microg.gms.location.network.NetworkLocationService"
 LOG=/data/local/tmp/baidu_nlp_boot.log
 MODDIR=$(cd "$(dirname "$0")" 2>/dev/null && pwd)
 [ -n "$MODDIR" ] || MODDIR=/data/adb/modules/baidu_network_location
 SNAP="$MODDIR/.appdata"
 DATA=/data/data/$PKG
+
+# 禁用 microG 自带的 fused / network 定位服务（只对 microG 生效，真 GMS / 无 GMS 自动跳过）。
+GMS=com.google.android.gms
+disable_microg_location() {
+  DONE=0
+  for C in \
+    "$GMS/org.microg.gms.location.provider.FusedLocationProviderService" \
+    "$GMS/org.microg.gms.location.network.NetworkLocationService"
+  do
+    pm disable --user 0 "$C" >/dev/null 2>&1 && DONE=1
+  done
+  if [ "$DONE" = "1" ]; then
+    P=$(pidof "$GMS" 2>/dev/null); [ -n "$P" ] && kill "$P" 2>/dev/null
+    echo "- 已禁用 microG 定位服务，系统 fused 回落到 AOSP（百度）"
+    log "action: microG location services disabled"
+  fi
+  return 0
+}
 
 log() { echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$LOG" 2>/dev/null; echo "$*"; }
 
@@ -103,16 +120,10 @@ if [ -d "$DATA" ] && [ -d "$SNAP" ] && [ -z "$(ls -A "$DATA/shared_prefs" 2>/dev
   log "action: appdata restored"
 fi
 
-# 5) microG
-if pm path "$GMS" >/dev/null 2>&1 && dumpsys package "$GMS" 2>/dev/null | grep -q "org\.microg\.gms"; then
-  pm disable --user 0 "$GMS_FUSED" >/dev/null 2>&1
-  pm disable --user 0 "$GMS_NLP" >/dev/null 2>&1
-  pids=$(pidof "$GMS" 2>/dev/null)
-  [ -n "$pids" ] && kill $pids >/dev/null 2>&1
-  echo "- microG 自带定位组件已禁用"
-fi
+# 4.5) 禁用 microG 定位服务（百度能接管的前提）
+disable_microg_location
 
-# 6) 触发一次定位
+# 5) 触发一次定位
 if [ "$(cmd location is-location-enabled 2>/dev/null)" = "true" ]; then
   echo "- 触发定位…"
   cmd location set-location-enabled false >/dev/null 2>&1

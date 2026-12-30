@@ -15,28 +15,36 @@
 #    同时这里会把 runtime-permissions.xml 里那条改成已授权；
 #    这一步在开机完成后才执行，所以改完需要再重启一次才会被系统采用。
 #
-# 3) 让系统 fused provider 回到 AOSP 实现。
-#    microG 自带的 FusedLocationProviderService 会走它自己的国外 NLP，
-#    完全绕过系统 network provider（百度）。禁用它之后，系统会改用
-#    /system/priv-app/FusedLocation 的 com.android.location.fused，
-#    它只依赖系统的 gps + network provider，
-#    于是「根据日出日落切换深色模式」、天气 App 等都能用上百度的国内定位。
+# 3) 应用数据快照 / 还原（应对安全模式禁用全部模块）。
+# 4) 开机自检 + 定位预热。
 #
-# 4) 关掉 microG 自带的网络定位服务，让 GMS Location API（Google 地图等）
-#    也回落到系统 network provider（百度）。
-#    microG 的 LocationManager 用静态标志 hasNetworkLocationServiceBuiltIn
-#    判断是否使用自带 NLP，禁用该组件后 queryIntentServices 返回空，
-#    标志变为 false，于是改走 requestSystemProviderUpdates("network")。
-#
-# 5) 应用数据快照 / 还原（应对安全模式禁用全部模块）。
-# 6) 开机自检 + 定位预热。
+# 5) 禁用 microG 自带的 fused / network 定位服务，让系统 fused 回落到 AOSP，
+#    这样平台和 GMS 的定位都会真正请求百度的 network provider。
+#    （若不这样做，microG 会占住系统 fused 槽位，百度收不到请求，天气 App 刷新定位会失败。）
 
 PKG=com.baidu.map.location
-GMS=com.google.android.gms
-GMS_FUSED="$GMS/org.microg.gms.location.provider.FusedLocationProviderService"
-GMS_NLP="$GMS/org.microg.gms.location.network.NetworkLocationService"
 LOG=/data/local/tmp/baidu_nlp_boot.log
 MARK=/data/adb/baidu_nlp_no_autogrant
+
+# 禁用 microG 自带的 fused / network 定位服务（只对 microG 生效）。
+# 组件路径是 microG 专有的，真 GMS / 无 GMS 设备上不存在，pm disable 会失败即忽略，
+# 不会影响真 GMS。只禁用这两个定位 Service，不动 microG 其它功能；禁用后系统
+# LocationManagerService 会回落到 AOSP fused provider，由它去请求百度。
+GMS=com.google.android.gms
+disable_microg_location() {
+  DONE=0
+  for C in \
+    "$GMS/org.microg.gms.location.provider.FusedLocationProviderService" \
+    "$GMS/org.microg.gms.location.network.NetworkLocationService"
+  do
+    pm disable --user 0 "$C" >/dev/null 2>&1 && DONE=1
+  done
+  if [ "$DONE" = "1" ]; then
+    P=$(pidof "$GMS" 2>/dev/null); [ -n "$P" ] && kill "$P" 2>/dev/null
+    log "microG location services disabled; system fused -> AOSP"
+  fi
+  return 0
+}
 
 log() { echo "[$(date '+%m-%d %H:%M:%S')] $*" >> "$LOG" 2>/dev/null; }
 
@@ -122,7 +130,7 @@ if [ ! -f "$MARK" ] && ! dumpsys package "$PKG" 2>/dev/null | grep -A1 "ACCESS_B
   done
 fi
 
-# 5) 应用数据快照 / 还原。
+# 3) 应用数据快照 / 还原。
 #    模块被「全部禁用」或进入安全模式时，/system/priv-app 下的本应用不挂载，
 #    PackageManager 会把这个"消失"的系统应用连同 /data/data/<pkg> 一起删掉。
 #    模块目录本身在 /data/adb/modules 下，不受影响，所以在这里留一份快照。
@@ -182,21 +190,7 @@ refresh_snapshot() {
   log "appdata snapshot refreshed"
 }
 
-# 3) 4) 只对装了 microG 的设备有意义。
-#    注意：必须用 pm disable，pm disable-user 在部分 ROM（LineageOS / Android 17）上会静默失败。
-#    GMS（PixelOS 等）上没有这两个组件，也不要去 kill 它的进程。
-if pm path "$GMS" >/dev/null 2>&1 && dumpsys package "$GMS" 2>/dev/null | grep -q "org\.microg\.gms"; then
-  pm disable --user 0 "$GMS_FUSED" >/dev/null 2>&1
-  pm disable --user 0 "$GMS_NLP" >/dev/null 2>&1
-
-  # 清掉 microG 的 hasNetworkLocationServiceBuiltIn 静态缓存（只在进程已启动时需要）。
-  pids=$(pidof "$GMS" 2>/dev/null)
-  if [ -n "$pids" ]; then
-    kill $pids >/dev/null 2>&1
-  fi
-fi
-
-# 6) 开机自检 + 预热。
+# 4) 开机自检 + 预热。
 #    百度 SDK 会静默丢弃开机后前 3 次「系统调用」的定位请求，
 #    如果系统自己还没拿到过位置，就在开机完成后主动触发一次，
 #    让「按日出日落切换深色模式」、天气 App 开机后就有坐标可用。
@@ -208,7 +202,11 @@ while [ $i -lt 30 ]; do
 done
 sleep 10
 
-# 5) 应用数据快照 / 还原（等锁定屏解锁后再做，late_start 阶段 /data/data 可能还看不到）
+# 禁用 microG 定位服务，让系统 fused 回到 AOSP，之后预热才会真正请求百度
+disable_microg_location
+sleep 3
+
+# 3) 应用数据快照 / 还原（等锁定屏解锁后再做，late_start 阶段 /data/data 可能还看不到）
 sync_appdata
 
 # 权限没补上就再补一次（比如权限库被 ROM 覆盖）
